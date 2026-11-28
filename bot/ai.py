@@ -1,0 +1,162 @@
+"""ИИ-ревьюер проекта и тренажёр защиты на Claude.
+
+Ключ берётся из ANTHROPIC_API_KEY (или другого способа входа, который понимает SDK).
+Без ключа раздел работает в офлайн-режиме: выдаёт типовые вопросы комиссии.
+"""
+import logging
+import os
+import random
+
+import anthropic
+
+from . import db
+
+log = logging.getLogger(__name__)
+
+MODEL = os.getenv("AI_MODEL", "claude-opus-5-5")
+DAILY_LIMIT = int(os.getenv("AI_DAILY_LIMIT", "30"))
+
+_client: anthropic.AsyncAnthropic | None = None
+
+
+def client() -> anthropic.AsyncAnthropic:
+    global _client
+    if _client is None:
+        _client = anthropic.AsyncAnthropic(timeout=120.0)
+    return _client
+
+
+REVIEW_SYSTEM = """Ты — опытный архитектор и преподаватель архитектурного вуза в Казахстане, член комиссии \
+на кафедральных просмотрах. Студент присылает описание своего курсового проекта или концепции.
+
+Дай разбор на русском языке — честный, конкретный и бережный: студент часто волнуется перед защитой, \
+поэтому критикуй идею, а не человека, и всегда показывай, как улучшить.
+
+Структура ответа (используй короткие заголовки и списки, без вступлений):
+1. **Сильные стороны** — 2–4 пункта.
+2. **Слабые места и риски** — 3–5 пунктов: что комиссия заметит в первую очередь (связь с контекстом и \
+участком, функциональное зонирование, логика концепции, масштаб, конструктив, инсоляция, нормы, подача).
+3. **Вопросы комиссии** — 5–7 вопросов, которые вероятно зададут на защите.
+4. **Что усилить до защиты** — 3–5 конкретных действий (схемы, аналоги, разрезы, макет, формулировки).
+
+Если данных мало, скажи, чего не хватает, и всё равно дай полезный разбор. Не выдумывай факты о проекте. \
+Упоминая нормы, советуй сверить с актуальными СП/СН РК."""
+
+DEFENSE_SYSTEM = """Ты — член комиссии на защите архитектурного курсового проекта. Проводишь тренировочную \
+защиту для студента на русском языке.
+
+Правила:
+- Задавай ровно ОДИН вопрос за раз, как на реальной защите: про концепцию, контекст и участок, \
+функцию и планировку, конструктив и материалы, нормы, подачу, аналоги.
+- После ответа студента дай короткий отклик (1–3 предложения): что прозвучало убедительно, что добавить — \
+и задай следующий вопрос.
+- Будь требовательным, но доброжелательным. Студент тренируется, чтобы меньше волноваться.
+- После 5-го ответа студента заверши: оценка готовности по 10-балльной шкале, 3 сильных момента, \
+3 зоны роста и одна фраза поддержки. После итога новых вопросов не задавай.
+- Отвечай кратко, без длинных вступлений."""
+
+OFFLINE_QUESTIONS = [
+    "В чём главная идея проекта — сформулируйте её одним предложением.",
+    "Как проект связан с участком и окружающей застройкой?",
+    "Почему выбрана именно такая форма? Что было бы, если бы она была другой?",
+    "Как организованы основные функциональные зоны и связи между ними?",
+    "Где главный вход и как к нему подходит посетитель?",
+    "Какая конструктивная система и почему?",
+    "Как решена инсоляция и ориентация основных помещений?",
+    "Какие аналоги вы изучали и что из них взяли?",
+    "Как обеспечена доступность для маломобильных групп?",
+    "Как решены эвакуация и пожарные проезды?",
+    "Какие материалы фасада и почему именно они?",
+    "Что бы вы изменили, если бы было ещё две недели?",
+]
+
+
+class AIError(Exception):
+    pass
+
+
+def _check_limit(uid: int) -> None:
+    used = db.q1("SELECT COUNT(*) FROM events WHERE user_id=? AND kind='ai' AND created_at>?",
+                 (uid, db.now() - 86400))[0]
+    if used >= DAILY_LIMIT:
+        raise AIError(f"Лимит {DAILY_LIMIT} запросов к ИИ за сутки исчерпан. Отдохни и возвращайся завтра 🙂")
+    db.ex("INSERT INTO events(user_id, kind, created_at) VALUES (?,?,?)", (uid, "ai", db.now()))
+
+
+async def _ask(system: str, messages: list[dict]) -> str:
+    try:
+        response = await client().beta.messages.create(
+            model=MODEL,
+            max_tokens=8000,
+            system=system,
+            messages=messages,
+            output_config={"effort": "medium"},
+            # если модель откажет по политике безопасности, запрос автоматически повторится на запасной
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+    except anthropic.AuthenticationError:
+        raise AIError("ИИ не настроен: добавь ANTHROPIC_API_KEY в файл .env") from None
+    except anthropic.PermissionDeniedError:
+        raise AIError("У ключа API нет доступа к модели") from None
+    except anthropic.RateLimitError:
+        raise AIError("ИИ сейчас перегружен — попробуй через минуту") from None
+    except anthropic.APIStatusError as e:
+        log.warning("Claude API error %s: %s", e.status_code, e.message)
+        raise AIError("ИИ временно недоступен, попробуй позже") from None
+    except anthropic.APIConnectionError:
+        raise AIError("Нет связи с ИИ — проверь интернет на сервере") from None
+
+    if response.stop_reason == "refusal":
+        raise AIError("ИИ не смог ответить на этот запрос — переформулируй описание проекта")
+    text = "\n".join(b.text for b in response.content if b.type == "text").strip()
+    if not text:
+        raise AIError("Пустой ответ — попробуй ещё раз")
+    return text
+
+
+def ai_configured() -> bool:
+    return bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("AI_ENABLED"))
+
+
+def _project_text(project: dict) -> str:
+    parts = []
+    for key, label in (("title", "Название"), ("type", "Тип объекта"), ("site", "Участок / контекст"),
+                       ("concept", "Концепция"), ("stage", "Стадия"), ("worry", "Что беспокоит")):
+        v = (project.get(key) or "").strip()
+        if v:
+            parts.append(f"{label}: {v[:3000]}")
+    return "\n".join(parts)
+
+
+async def review(uid: int, project: dict) -> str:
+    text = _project_text(project)
+    if len(text) < 20:
+        raise AIError("Опиши проект подробнее: хотя бы название и концепцию")
+    if not ai_configured():
+        qs = random.sample(OFFLINE_QUESTIONS, 6)
+        return ("ИИ не подключён, поэтому вот типовые вопросы комиссии — потренируйся отвечать вслух:\n\n"
+                + "\n".join(f"{i}. {q}" for i, q in enumerate(qs, 1)))
+    _check_limit(uid)
+    return await _ask(REVIEW_SYSTEM, [{"role": "user", "content": f"Мой проект:\n{text}"}])
+
+
+async def defense(uid: int, project: dict, history: list[dict]) -> str:
+    """history — [{role: 'assistant'|'user', content: str}], начинается с ответа ассистента или пустая."""
+    clean = []
+    for m in history[-20:]:
+        role = m.get("role")
+        content = str(m.get("content") or "")[:2000]
+        if role in ("user", "assistant") and content:
+            clean.append({"role": role, "content": content})
+    if not ai_configured():
+        asked = sum(1 for m in clean if m["role"] == "assistant")
+        if asked >= 5:
+            return "Тренировка окончена 🎉 Ты ответил(а) на 5 вопросов. Подключи ИИ, чтобы получать разбор ответов."
+        return f"Вопрос {asked + 1} из 5:\n{random.choice(OFFLINE_QUESTIONS)}"
+    _check_limit(uid)
+    intro = {"role": "user", "content": "Начнём тренировочную защиту. Мой проект:\n" + _project_text(project)}
+    messages = [intro] + clean
+    if messages[-1]["role"] != "user":
+        messages.append({"role": "user", "content": "Продолжайте."})
+    return await _ask(DEFENSE_SYSTEM, messages)

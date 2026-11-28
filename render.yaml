@@ -1,0 +1,21 @@
+# Render (render.com) — бесплатный веб-сервис: бот + Mini App по адресу https://<имя>.onrender.com
+# Диск на бесплатном тарифе стирается при перезапуске, поэтому база хранится в Telegram
+# (CLOUD_BACKUP_CHAT_ID), а чтобы сервис не засыпал, бот сам открывает свой /health.
+services:
+  - type: web
+    name: kulman-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m bot
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: CLOUD_BACKUP_CHAT_ID
+        sync: false
+      - key: DEFAULT_TZ
+        value: Asia/Almaty
+      - key: ANTHROPIC_API_KEY
+        sync: false
