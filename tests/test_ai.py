@@ -95,6 +95,24 @@ class AITest(unittest.TestCase):
         with self.assertRaises(ai.AIError) as e:
             self.ask()
         self.assertIn("лимит", str(e.exception))
+        self.assertEqual(len(self.requests), 1 + 3)  # лимит на одной модели — пробуем остальные
+
+        self.serve(lambda req: httpx.Response(503, json={"error": {"message": "The model is overloaded"}}))
+        with self.assertRaises(ai.AIError) as e:
+            self.ask()
+        self.assertIn("перегружен", str(e.exception))
+        self.assertIn("503", str(e.exception))
+
+        self.serve(lambda req: httpx.Response(400, json={"error": {
+            "message": "User location is not supported for the API use.", "status": "FAILED_PRECONDITION"}}))
+        with self.assertRaises(ai.AIError) as e:
+            self.ask()
+        self.assertIn("региона", str(e.exception))
+
+        self.serve(lambda req: httpx.Response(400, json={"error": {"message": "bad request"}}))
+        with self.assertRaises(ai.AIError) as e:
+            self.ask()
+        self.assertIn("код 400", str(e.exception))
 
         self.serve(lambda req: httpx.Response(200, json={"choices": []}))
         with self.assertRaises(ai.AIError):
@@ -106,6 +124,17 @@ class AITest(unittest.TestCase):
         with self.assertRaises(ai.AIError) as e:
             self.ask()
         self.assertIn("связи", str(e.exception))
+
+    def test_overloaded_model_falls_back(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+        first = ai.OPENAI_COMPATIBLE["gemini"][2][0]
+
+        def handler(req):
+            if json.loads(req.content)["model"] == first:
+                return httpx.Response(503, json={"error": {"message": "overloaded"}})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ок"}}]})
+        self.serve(handler)
+        self.assertEqual(self.ask(), "ок")
 
     def test_custom_model(self):
         os.environ["GROQ_API_KEY"] = "q"
