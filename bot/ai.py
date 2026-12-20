@@ -352,18 +352,39 @@ def _photo_note(images: list) -> str:
     return f"\n\nПриложено фото работы: {len(images)} шт." if images else ""
 
 
+def _offline_review(reason: str) -> str:
+    qs = random.sample(OFFLINE_QUESTIONS, 6)
+    return (f"{reason}, поэтому вот типовые вопросы комиссии — потренируйся отвечать вслух:\n\n"
+            + "\n".join(f"{i}. {q}" for i, q in enumerate(qs, 1)))
+
+
+def _offline_defense(history: list[dict], note: str = "") -> str:
+    """Тренировка без ИИ: пять типовых вопросов по очереди, без повторов."""
+    asked = sum(1 for m in history if m["role"] == "assistant")
+    prefix = f"*{note}*\n\n" if note else ""
+    if asked >= 5:
+        return prefix + ("Тренировка окончена 🎉 Ты ответил(а) на 5 вопросов. "
+                         "Когда ИИ снова заработает, он разберёт твои ответы.")
+    said = " ".join(m["content"] for m in history if m["role"] == "assistant")
+    fresh = [q for q in OFFLINE_QUESTIONS if q not in said] or OFFLINE_QUESTIONS
+    return f"{prefix}Вопрос {asked + 1} из 5:\n{random.choice(fresh)}"
+
+
 async def review(uid: int, project: dict, images=None) -> str:
     images = clean_images(images)
     text = _project_text(project)
     if len(text) < 20 and not images:
         raise AIError("Опиши проект подробнее: хотя бы название и концепцию — или приложи фото работы")
     if not ai_configured():
-        qs = random.sample(OFFLINE_QUESTIONS, 6)
-        return ("ИИ не подключён, поэтому вот типовые вопросы комиссии — потренируйся отвечать вслух:\n\n"
-                + "\n".join(f"{i}. {q}" for i, q in enumerate(qs, 1)))
+        return _offline_review("ИИ не подключён")
     _check_limit(uid)
     content = f"Мой проект:\n{text or '(описания нет, смотри фото)'}" + _photo_note(images)
-    return await _ask(REVIEW_SYSTEM, [{"role": "user", "content": content}], images)
+    try:
+        return await _ask(REVIEW_SYSTEM, [{"role": "user", "content": content}], images)
+    except AIError as e:
+        # ИИ отключился (лимит, перегрузка, нет связи) — не оставляем студента с ошибкой
+        log.warning("разбор: ИИ недоступен, офлайн-режим: %s", e)
+        return _offline_review(f"ИИ сейчас недоступен ({e})")
 
 
 async def defense(uid: int, project: dict, history: list[dict], images=None) -> str:
@@ -376,14 +397,15 @@ async def defense(uid: int, project: dict, history: list[dict], images=None) -> 
         if role in ("user", "assistant") and content:
             clean.append({"role": role, "content": content})
     if not ai_configured():
-        asked = sum(1 for m in clean if m["role"] == "assistant")
-        if asked >= 5:
-            return "Тренировка окончена 🎉 Ты ответил(а) на 5 вопросов. Подключи ИИ, чтобы получать разбор ответов."
-        return f"Вопрос {asked + 1} из 5:\n{random.choice(OFFLINE_QUESTIONS)}"
+        return _offline_defense(clean)
     _check_limit(uid)
     intro = {"role": "user", "content": "Начнём тренировочную защиту. Мой проект:\n"
              + (_project_text(project) or "(описания нет, смотри фото)") + _photo_note(images)}
     messages = [intro] + clean
     if messages[-1]["role"] != "user":
         messages.append({"role": "user", "content": "Продолжайте."})
-    return await _ask(DEFENSE_SYSTEM, messages, images)
+    try:
+        return await _ask(DEFENSE_SYSTEM, messages, images)
+    except AIError as e:
+        log.warning("защита: ИИ недоступен, офлайн-режим: %s", e)
+        return _offline_defense(clean, f"ИИ сейчас недоступен ({e}), поэтому продолжаем на типовых вопросах.")
