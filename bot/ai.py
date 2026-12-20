@@ -174,11 +174,26 @@ _http: httpx.AsyncClient | None = None
 _working_model: dict[str, str] = {}
 
 
-def _http_client() -> httpx.AsyncClient:
-    global _http
-    if _http is None:
-        _http = httpx.AsyncClient(timeout=120.0)
-    return _http
+# Сколько ждём ответа модели. Дольше держать запрос нет смысла: приложение и хостинг оборвут его раньше.
+HTTP_TIMEOUT = httpx.Timeout(90.0, connect=15.0)
+
+
+async def _post(url: str, headers: dict, payload: dict) -> httpx.Response:
+    """Один запрос к ИИ. На каждый запрос — новое соединение: переиспользованное «засыпает»
+    между обращениями, и второй запрос подряд падал с ошибкой связи. Обрыв связи повторяем один раз."""
+    for attempt in (1, 2):
+        try:
+            if _http is not None:  # подмена в тестах
+                return await _http.post(url, headers=headers, json=payload)
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as http:
+                return await http.post(url, headers=headers, json=payload)
+        except httpx.TimeoutException:
+            raise
+        except httpx.TransportError as e:
+            log.warning("ИИ: обрыв связи (попытка %s): %r", attempt, e)
+            if attempt == 2:
+                raise
+    raise AssertionError("unreachable")
 
 
 def _with_images(messages: list[dict], images: list[tuple[str, str]], style: str) -> list[dict]:
@@ -207,16 +222,23 @@ async def _ask_openai_compatible(name: str, system: str, messages: list[dict],
         models = list(defaults)
     payload_messages = [{"role": "system", "content": system}] + _with_images(messages, images or [], "openai")
     failures: list[tuple[int, str]] = []
+    headers = {"Authorization": f"Bearer {_env(*keys)}"}
     for model in models:
+        payload = {"model": model, "messages": payload_messages, "max_tokens": 6000}
+        if name == "gemini":
+            payload["reasoning_effort"] = "low"  # меньше «раздумий» — ответ приходит заметно быстрее
         try:
-            r = await _http_client().post(
-                url,
-                headers={"Authorization": f"Bearer {_env(*keys)}"},
-                json={"model": model, "messages": payload_messages, "max_tokens": 8000},
-            )
+            r = await _post(url, headers, payload)
+            if r.status_code == 400 and "reasoning_effort" in payload and "reasoning" in r.text.lower():
+                payload.pop("reasoning_effort")  # модель не знает этот параметр — повторяем без него
+                r = await _post(url, headers, payload)
+        except httpx.TimeoutException as e:
+            log.warning("%s: модель %s не успела ответить: %r", name, model, e)
+            raise AIError("ИИ не успел ответить за полторы минуты — попробуй ещё раз"
+                          + (" или приложи меньше фото" if images else "")) from None
         except httpx.HTTPError as e:
             log.warning("%s: нет связи при запросе к %s: %r", name, model, e)
-            raise AIError("Нет связи с ИИ — проверь интернет на сервере") from None
+            raise AIError(f"Нет связи с ИИ — попробуй ещё раз через минуту ({type(e).__name__})") from None
         body = r.text[:500]
         if r.status_code == 200:
             try:
