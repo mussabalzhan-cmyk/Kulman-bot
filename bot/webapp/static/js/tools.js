@@ -21,7 +21,7 @@ export function ToolsTab({ boot }) {
     <div class="grid2">${TOOLS.map(([id, title, sub, icon, tone]) => html`
       <button class=${"tile " + tone} onClick=${() => open(id)}><div class="tile-icon"><${Icon} name=${icon} /></div>
         <div class="tile-title">${title}</div><div class="tile-sub">${sub}</div></button>`)}</div>
-    ${!boot.ai && html`<div class="notice" style="margin-top:14px">ИИ работает в офлайн-режиме (типовые вопросы). Чтобы включить полноценный разбор, добавь ключ <b>ANTHROPIC_API_KEY</b> в .env бота.</div>`}
+    ${!boot.ai && html`<div class="notice" style="margin-top:14px">ИИ работает в офлайн-режиме (типовые вопросы). Чтобы включить полноценный разбор, добавь бесплатный ключ <b>GEMINI_API_KEY</b> (aistudio.google.com) в настройки бота.</div>`}
   </div>`;
 }
 
