@@ -1,6 +1,10 @@
-"""ИИ-ревьюер проекта и тренажёр защиты на Claude.
+"""ИИ-ревьюер проекта и тренажёр защиты.
 
-Ключ берётся из ANTHROPIC_API_KEY (или другого способа входа, который понимает SDK).
+Работает с любым из провайдеров — какой ключ задан в окружении, тот и используется:
+  GEMINI_API_KEY      — Google Gemini (есть бесплатный тариф, ключ на aistudio.google.com)
+  GROQ_API_KEY        — Groq (есть бесплатный тариф)
+  OPENROUTER_API_KEY  — OpenRouter (есть бесплатные модели)
+  ANTHROPIC_API_KEY   — Claude (платный)
 Без ключа раздел работает в офлайн-режиме: выдаёт типовые вопросы комиссии.
 """
 import logging
@@ -8,13 +12,52 @@ import os
 import random
 
 import anthropic
+import httpx
 
 from . import db
 
 log = logging.getLogger(__name__)
 
-MODEL = os.getenv("AI_MODEL", "claude-opus-5-5")
 DAILY_LIMIT = int(os.getenv("AI_DAILY_LIMIT", "30"))
+ANTHROPIC_MODEL = "claude-opus-5-5"
+
+# Провайдеры с OpenAI-совместимым API: (переменные с ключом, адрес, модели по порядку предпочтения).
+# Названия бесплатных моделей со временем меняются, поэтому бот пробует их по очереди
+# и запоминает первую, которая ответила. Свою модель можно задать через AI_MODEL.
+OPENAI_COMPATIBLE = {
+    "gemini": (("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+               "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+               ("gemini-flash-latest", "gemini-3-flash-preview", "gemini-2.5-flash")),
+    "groq": (("GROQ_API_KEY",),
+             "https://api.groq.com/openai/v1/chat/completions",
+             ("openai/gpt-oss-120b", "qwen/qwen3.6-27b", "llama-3.3-70b-versatile")),
+    "openrouter": (("OPENROUTER_API_KEY",),
+                   "https://openrouter.ai/api/v1/chat/completions",
+                   ("openrouter/free", "meta-llama/llama-3.3-70b-instruct:free")),
+}
+
+
+def _env(*names: str) -> str:
+    for n in names:
+        v = (os.getenv(n) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def provider() -> str | None:
+    """Какой ИИ подключён: 'gemini' | 'groq' | 'openrouter' | 'anthropic' | None."""
+    forced = (os.getenv("AI_PROVIDER") or "").strip().lower()
+    if forced in OPENAI_COMPATIBLE and _env(*OPENAI_COMPATIBLE[forced][0]):
+        return forced
+    if forced == "anthropic":
+        return "anthropic"
+    for name, (keys, _, _) in OPENAI_COMPATIBLE.items():
+        if _env(*keys):
+            return name
+    if _env("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AI_ENABLED"):
+        return "anthropic"
+    return None
 
 _client: anthropic.AsyncAnthropic | None = None
 
@@ -83,10 +126,68 @@ def _check_limit(uid: int) -> None:
     db.ex("INSERT INTO events(user_id, kind, created_at) VALUES (?,?,?)", (uid, "ai", db.now()))
 
 
+_http: httpx.AsyncClient | None = None
+_working_model: dict[str, str] = {}
+
+
+def _http_client() -> httpx.AsyncClient:
+    global _http
+    if _http is None:
+        _http = httpx.AsyncClient(timeout=120.0)
+    return _http
+
+
+async def _ask_openai_compatible(name: str, system: str, messages: list[dict]) -> str:
+    keys, url, defaults = OPENAI_COMPATIBLE[name]
+    custom = (os.getenv("AI_MODEL") or "").strip()
+    if custom:
+        models = [custom]
+    elif name in _working_model:
+        models = [_working_model[name]]
+    else:
+        models = list(defaults)
+    payload_messages = [{"role": "system", "content": system}] + messages
+    last_status = 0
+    for model in models:
+        try:
+            r = await _http_client().post(
+                url,
+                headers={"Authorization": f"Bearer {_env(*keys)}"},
+                json={"model": model, "messages": payload_messages, "max_tokens": 8000},
+            )
+        except httpx.HTTPError:
+            raise AIError("Нет связи с ИИ — проверь интернет на сервере") from None
+        last_status = r.status_code
+        body = r.text[:500]
+        if r.status_code == 200:
+            try:
+                text = (r.json()["choices"][0]["message"].get("content") or "").strip()
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                text = ""
+            if not text:
+                raise AIError("Пустой ответ — попробуй ещё раз")
+            _working_model[name] = model
+            return text
+        if r.status_code in (401, 403) or "api key" in body.lower():
+            log.warning("%s: ключ отклонён (%s): %s", name, r.status_code, body)
+            raise AIError("Ключ ИИ не подошёл — проверь его в настройках бота")
+        if r.status_code == 429:
+            raise AIError("Бесплатный лимит ИИ на сейчас исчерпан — попробуй через минуту")
+        log.warning("%s: модель %s не ответила (%s): %s", name, model, r.status_code, body)
+        if r.status_code not in (400, 404):
+            break  # сбой сервиса — другая модель не поможет
+    _working_model.pop(name, None)
+    log.warning("%s: ни одна модель не ответила, последний код %s", name, last_status)
+    raise AIError("ИИ временно недоступен, попробуй позже")
+
+
 async def _ask(system: str, messages: list[dict]) -> str:
+    name = provider()
+    if name in OPENAI_COMPATIBLE:
+        return await _ask_openai_compatible(name, system, messages)
     try:
         response = await client().beta.messages.create(
-            model=MODEL,
+            model=os.getenv("AI_MODEL") or ANTHROPIC_MODEL,
             max_tokens=8000,
             system=system,
             messages=messages,
@@ -96,7 +197,7 @@ async def _ask(system: str, messages: list[dict]) -> str:
             fallbacks="default",
         )
     except anthropic.AuthenticationError:
-        raise AIError("ИИ не настроен: добавь ANTHROPIC_API_KEY в файл .env") from None
+        raise AIError("ИИ не настроен: добавь GEMINI_API_KEY (бесплатно) в настройки бота") from None
     except anthropic.PermissionDeniedError:
         raise AIError("У ключа API нет доступа к модели") from None
     except anthropic.RateLimitError:
@@ -116,7 +217,7 @@ async def _ask(system: str, messages: list[dict]) -> str:
 
 
 def ai_configured() -> bool:
-    return bool(os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN") or os.getenv("AI_ENABLED"))
+    return provider() is not None
 
 
 def _project_text(project: dict) -> str:
