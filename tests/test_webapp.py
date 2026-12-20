@@ -7,7 +7,9 @@ import unittest
 
 os.environ["DB_PATH"] = ":memory:"
 os.environ["BOT_TOKEN"] = "123456:TEST"
-os.environ.pop("ANTHROPIC_API_KEY", None)
+for _k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AI_ENABLED", "AI_PROVIDER", "AI_MODEL",
+           "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY"):
+    os.environ.pop(_k, None)
 os.environ.pop("DEV_USER_ID", None)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
