@@ -7,6 +7,8 @@
   ANTHROPIC_API_KEY   — Claude (платный)
 Без ключа раздел работает в офлайн-режиме: выдаёт типовые вопросы комиссии.
 """
+import base64
+import binascii
 import logging
 import os
 import random
@@ -83,7 +85,11 @@ REVIEW_SYSTEM = """Ты — опытный архитектор и препод�
 4. **Что усилить до защиты** — 3–5 конкретных действий (схемы, аналоги, разрезы, макет, формулировки).
 
 Если данных мало, скажи, чего не хватает, и всё равно дай полезный разбор. Не выдумывай факты о проекте. \
-Упоминая нормы, советуй сверить с актуальными СП/СН РК."""
+Упоминая нормы, советуй сверить с актуальными СП/СН РК.
+
+Если студент приложил фото работы (планшеты, чертежи, эскизы, макет), внимательно рассмотри их и опирайся \
+на то, что реально видно: композиция листа, читаемость чертежей, графика и подача, масштаб, логика планов и \
+фасадов. Называй конкретные места на фото. Если что-то не разобрать — скажи об этом, не додумывай."""
 
 DEFENSE_SYSTEM = """Ты — член комиссии на защите архитектурного курсового проекта. Проводишь тренировочную \
 защиту для студента на русском языке.
@@ -96,7 +102,8 @@ DEFENSE_SYSTEM = """Ты — член комиссии на защите арх�
 - Будь требовательным, но доброжелательным. Студент тренируется, чтобы меньше волноваться.
 - После 5-го ответа студента заверши: оценка готовности по 10-балльной шкале, 3 сильных момента, \
 3 зоны роста и одна фраза поддержки. После итога новых вопросов не задавай.
-- Отвечай кратко, без длинных вступлений."""
+- Отвечай кратко, без длинных вступлений.
+- Если студент приложил фото работы (планшеты, чертежи, макет), задавай вопросы и по тому, что на них видно."""
 
 OFFLINE_QUESTIONS = [
     "В чём главная идея проекта — сформулируйте её одним предложением.",
@@ -118,6 +125,36 @@ class AIError(Exception):
     pass
 
 
+MAX_IMAGES = 3
+MAX_IMAGE_BYTES = 1_500_000  # одно фото после сжатия в приложении
+IMAGE_TYPES = ("image/jpeg", "image/png", "image/webp")
+
+
+def clean_images(raw) -> list[tuple[str, str]]:
+    """Проверяет фото из приложения (data:image/...;base64,...) → [(тип, base64)]."""
+    if not raw:
+        return []
+    if not isinstance(raw, list):
+        raise AIError("Фото переданы в неверном виде")
+    if len(raw) > MAX_IMAGES:
+        raise AIError(f"Можно приложить не больше {MAX_IMAGES} фото")
+    out = []
+    for item in raw:
+        if not isinstance(item, str) or not item.startswith("data:") or ";base64," not in item:
+            raise AIError("Не удалось прочитать фото — попробуй выбрать его ещё раз")
+        head, data = item[5:].split(";base64,", 1)
+        if head not in IMAGE_TYPES:
+            raise AIError("Подходят только фото JPG, PNG или WebP")
+        try:
+            size = len(base64.b64decode(data, validate=True))
+        except (binascii.Error, ValueError):
+            raise AIError("Не удалось прочитать фото — попробуй выбрать его ещё раз") from None
+        if not size or size > MAX_IMAGE_BYTES:
+            raise AIError("Фото слишком большое — выбери другое или сделай снимок экрана")
+        out.append((head, data))
+    return out
+
+
 def _check_limit(uid: int) -> None:
     used = db.q1("SELECT COUNT(*) FROM events WHERE user_id=? AND kind='ai' AND created_at>?",
                  (uid, db.now() - 86400))[0]
@@ -137,7 +174,22 @@ def _http_client() -> httpx.AsyncClient:
     return _http
 
 
-async def _ask_openai_compatible(name: str, system: str, messages: list[dict]) -> str:
+def _with_images(messages: list[dict], images: list[tuple[str, str]], style: str) -> list[dict]:
+    """Прикладывает фото к первому сообщению студента в формате нужного API."""
+    if not images:
+        return messages
+    first = messages[0]
+    if style == "openai":
+        parts = [{"type": "text", "text": first["content"]}]
+        parts += [{"type": "image_url", "image_url": {"url": f"data:{t};base64,{d}"}} for t, d in images]
+    else:
+        parts = [{"type": "image", "source": {"type": "base64", "media_type": t, "data": d}} for t, d in images]
+        parts.append({"type": "text", "text": first["content"]})
+    return [{"role": first["role"], "content": parts}] + messages[1:]
+
+
+async def _ask_openai_compatible(name: str, system: str, messages: list[dict],
+                                 images: list[tuple[str, str]] | None = None) -> str:
     keys, url, defaults = OPENAI_COMPATIBLE[name]
     custom = (os.getenv("AI_MODEL") or "").strip()
     if custom:
@@ -146,7 +198,7 @@ async def _ask_openai_compatible(name: str, system: str, messages: list[dict]) -
         models = [_working_model[name]]
     else:
         models = list(defaults)
-    payload_messages = [{"role": "system", "content": system}] + messages
+    payload_messages = [{"role": "system", "content": system}] + _with_images(messages, images or [], "openai")
     last_status = 0
     for model in models:
         try:
@@ -178,13 +230,16 @@ async def _ask_openai_compatible(name: str, system: str, messages: list[dict]) -
             break  # сбой сервиса — другая модель не поможет
     _working_model.pop(name, None)
     log.warning("%s: ни одна модель не ответила, последний код %s", name, last_status)
+    if images and last_status in (400, 404):
+        raise AIError("ИИ не смог принять фото — попробуй без фото или с другим снимком")
     raise AIError("ИИ временно недоступен, попробуй позже")
 
 
-async def _ask(system: str, messages: list[dict]) -> str:
+async def _ask(system: str, messages: list[dict], images: list[tuple[str, str]] | None = None) -> str:
     name = provider()
     if name in OPENAI_COMPATIBLE:
-        return await _ask_openai_compatible(name, system, messages)
+        return await _ask_openai_compatible(name, system, messages, images)
+    messages = _with_images(messages, images or [], "anthropic")
     try:
         response = await client().beta.messages.create(
             model=os.getenv("AI_MODEL") or ANTHROPIC_MODEL,
@@ -230,20 +285,27 @@ def _project_text(project: dict) -> str:
     return "\n".join(parts)
 
 
-async def review(uid: int, project: dict) -> str:
+def _photo_note(images: list) -> str:
+    return f"\n\nПриложено фото работы: {len(images)} шт." if images else ""
+
+
+async def review(uid: int, project: dict, images=None) -> str:
+    images = clean_images(images)
     text = _project_text(project)
-    if len(text) < 20:
-        raise AIError("Опиши проект подробнее: хотя бы название и концепцию")
+    if len(text) < 20 and not images:
+        raise AIError("Опиши проект подробнее: хотя бы название и концепцию — или приложи фото работы")
     if not ai_configured():
         qs = random.sample(OFFLINE_QUESTIONS, 6)
         return ("ИИ не подключён, поэтому вот типовые вопросы комиссии — потренируйся отвечать вслух:\n\n"
                 + "\n".join(f"{i}. {q}" for i, q in enumerate(qs, 1)))
     _check_limit(uid)
-    return await _ask(REVIEW_SYSTEM, [{"role": "user", "content": f"Мой проект:\n{text}"}])
+    content = f"Мой проект:\n{text or '(описания нет, смотри фото)'}" + _photo_note(images)
+    return await _ask(REVIEW_SYSTEM, [{"role": "user", "content": content}], images)
 
 
-async def defense(uid: int, project: dict, history: list[dict]) -> str:
+async def defense(uid: int, project: dict, history: list[dict], images=None) -> str:
     """history — [{role: 'assistant'|'user', content: str}], начинается с ответа ассистента или пустая."""
+    images = clean_images(images)
     clean = []
     for m in history[-20:]:
         role = m.get("role")
@@ -256,8 +318,9 @@ async def defense(uid: int, project: dict, history: list[dict]) -> str:
             return "Тренировка окончена 🎉 Ты ответил(а) на 5 вопросов. Подключи ИИ, чтобы получать разбор ответов."
         return f"Вопрос {asked + 1} из 5:\n{random.choice(OFFLINE_QUESTIONS)}"
     _check_limit(uid)
-    intro = {"role": "user", "content": "Начнём тренировочную защиту. Мой проект:\n" + _project_text(project)}
+    intro = {"role": "user", "content": "Начнём тренировочную защиту. Мой проект:\n"
+             + (_project_text(project) or "(описания нет, смотри фото)") + _photo_note(images)}
     messages = [intro] + clean
     if messages[-1]["role"] != "user":
         messages.append({"role": "user", "content": "Продолжайте."})
-    return await _ask(DEFENSE_SYSTEM, messages)
+    return await _ask(DEFENSE_SYSTEM, messages, images)
