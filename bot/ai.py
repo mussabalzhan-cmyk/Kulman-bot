@@ -206,7 +206,7 @@ async def _ask_openai_compatible(name: str, system: str, messages: list[dict],
     else:
         models = list(defaults)
     payload_messages = [{"role": "system", "content": system}] + _with_images(messages, images or [], "openai")
-    last_status = 0
+    failures: list[tuple[int, str]] = []
     for model in models:
         try:
             r = await _http_client().post(
@@ -214,9 +214,9 @@ async def _ask_openai_compatible(name: str, system: str, messages: list[dict],
                 headers={"Authorization": f"Bearer {_env(*keys)}"},
                 json={"model": model, "messages": payload_messages, "max_tokens": 8000},
             )
-        except httpx.HTTPError:
+        except httpx.HTTPError as e:
+            log.warning("%s: нет связи при запросе к %s: %r", name, model, e)
             raise AIError("Нет связи с ИИ — проверь интернет на сервере") from None
-        last_status = r.status_code
         body = r.text[:500]
         if r.status_code == 200:
             try:
@@ -224,22 +224,37 @@ async def _ask_openai_compatible(name: str, system: str, messages: list[dict],
             except (ValueError, KeyError, IndexError, TypeError, AttributeError):
                 text = ""
             if not text:
+                log.warning("%s: модель %s вернула пустой ответ: %s", name, model, body)
                 raise AIError("Пустой ответ — попробуй ещё раз")
             _working_model[name] = model
             return text
-        if r.status_code in (401, 403) or "api key" in body.lower():
+        low = body.lower()
+        if "location is not supported" not in low and (r.status_code == 401 or "api key" in low
+                                                         or "api_key" in low):
             log.warning("%s: ключ отклонён (%s): %s", name, r.status_code, body)
             raise AIError("Ключ ИИ не подошёл — проверь его в настройках бота")
-        if r.status_code == 429:
-            raise AIError("Бесплатный лимит ИИ на сейчас исчерпан — попробуй через минуту")
+        # любая другая ошибка — пробуем следующую модель: эта может быть перегружена,
+        # переименована или не входить в бесплатный тариф
         log.warning("%s: модель %s не ответила (%s): %s", name, model, r.status_code, body)
-        if r.status_code not in (400, 404):
-            break  # сбой сервиса — другая модель не поможет
+        failures.append((r.status_code, low))
     _working_model.pop(name, None)
-    log.warning("%s: ни одна модель не ответила, последний код %s", name, last_status)
-    if images and last_status in (400, 404):
-        raise AIError("ИИ не смог принять фото — попробуй без фото или с другим снимком")
-    raise AIError("ИИ временно недоступен, попробуй позже")
+    raise AIError(_failure_message(failures, bool(images)))
+
+
+def _failure_message(failures: list[tuple[int, str]], with_images: bool) -> str:
+    """Понятное объяснение, почему не ответила ни одна модель (код ошибки — для диагностики)."""
+    codes = [c for c, _ in failures]
+    last = codes[-1] if codes else 0
+    if any("location is not supported" in b for _, b in failures):
+        return ("Бесплатный Gemini не работает из региона, где размещён бот. "
+                "Подключи другой бесплатный ключ: OPENROUTER_API_KEY или GROQ_API_KEY")
+    if 429 in codes:
+        return "Бесплатный лимит ИИ на сейчас исчерпан — попробуй через минуту (код 429)"
+    if any(c in (500, 502, 503, 504) for c in codes):
+        return f"ИИ сейчас перегружен — попробуй ещё раз через минуту (код {last})"
+    if with_images and all(c in (400, 404) for c in codes):
+        return f"ИИ не смог принять фото — попробуй без фото или с другим снимком (код {last})"
+    return f"ИИ временно недоступен, попробуй позже (код {last})"
 
 
 async def _ask(system: str, messages: list[dict], images: list[tuple[str, str]] | None = None) -> str:
