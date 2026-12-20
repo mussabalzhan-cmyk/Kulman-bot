@@ -195,6 +195,29 @@ class AITest(unittest.TestCase):
             self.ask()
         self.assertIn("Дневной", str(e.exception))
 
+    def test_offline_fallback_when_ai_is_down(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+        self.serve(lambda req: httpx.Response(429, json={"error": {"message": "quota"}}))
+        text = asyncio.run(ai.review(71, {"title": "Библиотека у парка", "concept": "Дом-книга"}))
+        self.assertIn("ИИ сейчас недоступен", text)
+        self.assertIn("лимит", text)
+        self.assertIn("6. ", text)  # шесть типовых вопросов
+
+        first = asyncio.run(ai.defense(72, {"title": "Библиотека"}, []))
+        self.assertIn("Вопрос 1 из 5", first)
+        self.assertIn("продолжаем на типовых вопросах", first)
+        history = []
+        for n in range(1, 6):  # вопросы не повторяются
+            q = asyncio.run(ai.defense(72, {"title": "Библиотека"}, history))
+            self.assertIn(f"Вопрос {n} из 5", q)
+            self.assertFalse(any(q.splitlines()[-1] in h["content"] for h in history))
+            history += [{"role": "assistant", "content": q}, {"role": "user", "content": "ответ"}]
+        self.assertIn("Тренировка окончена", asyncio.run(ai.defense(72, {"title": "Библиотека"}, history)))
+
+        # ошибки самого запроса по-прежнему видны студенту
+        with self.assertRaises(ai.AIError):
+            asyncio.run(ai.review(71, {}))
+
     def test_custom_model(self):
         os.environ["GROQ_API_KEY"] = "q"
         os.environ["AI_MODEL"] = "my-model"
@@ -245,9 +268,10 @@ class AITest(unittest.TestCase):
     def test_photo_rejected_by_model(self):
         os.environ["GROQ_API_KEY"] = "q"
         self.serve(lambda req: httpx.Response(400, json={"error": {"message": "image input not supported"}}))
-        with self.assertRaises(ai.AIError) as e:
-            asyncio.run(ai.review(73, {"title": "Библиотека у парка", "concept": "Дом-книга"}, [self.PHOTO]))
-        self.assertIn("фото", str(e.exception))
+        # ИИ не принял фото — вместо ошибки студент получает офлайн-вопросы с объяснением
+        text = asyncio.run(ai.review(73, {"title": "Библиотека у парка", "concept": "Дом-книга"}, [self.PHOTO]))
+        self.assertIn("не смог принять фото", text)
+        self.assertIn("типовые вопросы", text)
 
     def test_anthropic_image_format(self):
         out = ai._with_images([{"role": "user", "content": "проект"}], [("image/png", "QUJD")], "anthropic")
