@@ -136,6 +136,46 @@ class AITest(unittest.TestCase):
         self.serve(handler)
         self.assertEqual(self.ask(), "ок")
 
+    def test_connection_drop_is_retried(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+        calls = []
+
+        def handler(req):
+            calls.append(1)
+            if len(calls) == 1:
+                raise httpx.RemoteProtocolError("Server disconnected")
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ок"}}]})
+        self.serve(handler)
+        self.assertEqual(self.ask(), "ок")
+        self.assertEqual(len(calls), 2)
+
+    def test_timeout_message(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+
+        def slow(req):
+            raise httpx.ReadTimeout("slow")
+        self.serve(slow)
+        with self.assertRaises(ai.AIError) as e:
+            self.ask()
+        self.assertIn("не успел", str(e.exception))
+        self.assertEqual(len(self.requests), 1)  # после таймаута не ждём ещё три раза
+
+    def test_gemini_fast_mode_with_fallback(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+        bodies = []
+
+        def handler(req):
+            body = json.loads(req.content)
+            bodies.append(body)
+            if "reasoning_effort" in body:
+                return httpx.Response(400, json={"error": {"message": "Unknown parameter: reasoning_effort"}})
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ок"}}]})
+        self.serve(handler)
+        self.assertEqual(self.ask(), "ок")
+        self.assertEqual(bodies[0]["reasoning_effort"], "low")
+        self.assertNotIn("reasoning_effort", bodies[1])
+        self.assertEqual(bodies[0]["model"], bodies[1]["model"])
+
     def test_custom_model(self):
         os.environ["GROQ_API_KEY"] = "q"
         os.environ["AI_MODEL"] = "my-model"
