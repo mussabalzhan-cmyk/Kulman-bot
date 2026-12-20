@@ -725,12 +725,13 @@ async def ai_endpoint(request: Request):
         err(404, "Неизвестный режим")
     data = await body(request)
     project = data.get("project") if isinstance(data.get("project"), dict) else {}
+    images = data.get("images")
     try:
         if request.path_params["mode"] == "review":
-            text = await ai.review(user["id"], project)
+            text = await ai.review(user["id"], project, images)
         else:
             history = data.get("messages") if isinstance(data.get("messages"), list) else []
-            text = await ai.defense(user["id"], project, history)
+            text = await ai.defense(user["id"], project, history, images)
     except ai.AIError as e:
         err(400, str(e))
     return respond({"text": text, "ai": ai.ai_configured()})
