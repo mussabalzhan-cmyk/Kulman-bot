@@ -170,6 +170,16 @@ def _check_limit(uid: int) -> None:
     db.ex("INSERT INTO events(user_id, kind, created_at) VALUES (?,?,?)", (uid, "ai", db.now()))
 
 
+def providers() -> list[str]:
+    """Все подключённые бесплатные провайдеры по порядку: основной первым, остальные — запасные."""
+    names = [n for n, (keys, _, _) in OPENAI_COMPATIBLE.items() if _env(*keys)]
+    first = provider()
+    if first in names:
+        names.remove(first)
+        names.insert(0, first)
+    return names
+
+
 _http: httpx.AsyncClient | None = None
 _working_model: dict[str, str] = {}
 
@@ -271,6 +281,8 @@ def _failure_message(failures: list[tuple[int, str]], with_images: bool) -> str:
         return ("Бесплатный Gemini не работает из региона, где размещён бот. "
                 "Подключи другой бесплатный ключ: OPENROUTER_API_KEY или GROQ_API_KEY")
     if 429 in codes:
+        if any(c == 429 and ("perday" in b or "per day" in b or "daily" in b) for c, b in failures):
+            return "Дневной бесплатный лимит ИИ исчерпан — он обновится завтра (код 429)"
         return "Бесплатный лимит ИИ на сейчас исчерпан — попробуй через минуту (код 429)"
     if any(c in (500, 502, 503, 504) for c in codes):
         return f"ИИ сейчас перегружен — попробуй ещё раз через минуту (код {last})"
@@ -280,9 +292,16 @@ def _failure_message(failures: list[tuple[int, str]], with_images: bool) -> str:
 
 
 async def _ask(system: str, messages: list[dict], images: list[tuple[str, str]] | None = None) -> str:
-    name = provider()
-    if name in OPENAI_COMPATIBLE:
-        return await _ask_openai_compatible(name, system, messages, images)
+    if provider() in OPENAI_COMPATIBLE:
+        # если у основного провайдера кончился лимит или он недоступен — пробуем запасные ключи
+        first_error: AIError | None = None
+        for name in providers():
+            try:
+                return await _ask_openai_compatible(name, system, messages, images)
+            except AIError as e:
+                log.warning("%s не ответил: %s", name, e)
+                first_error = first_error or e
+        raise first_error or AIError("ИИ не настроен")
     messages = _with_images(messages, images or [], "anthropic")
     try:
         response = await client().beta.messages.create(
