@@ -72,7 +72,7 @@ Telegram-бот, который следит за эскизами, клаузу
    - Runtime **Python 3**, Build Command `pip install -r requirements.txt`, Start Command `python -m bot`;
    - Instance Type **Free**;
    - Environment Variables: `BOT_TOKEN` (токен), `CLOUD_BACKUP_CHAT_ID` (твой ID), `DEFAULT_TZ` = `Asia/Almaty`,
-     по желанию `ANTHROPIC_API_KEY`.
+     по желанию `GEMINI_API_KEY` (бесплатный ИИ).
    
    Нажми **Deploy**. Через 2–5 минут в логе появится «Бот @… запущен», а кнопка «Открыть» в Telegram будет вести
    на `https://<имя>.onrender.com`.
@@ -169,9 +169,10 @@ Telegram открывает Mini App только по **HTTPS**. Веб-сер�
 У быстрого туннеля адрес меняется при каждом запуске. Для постоянной работы размести бота на VPS с доменом
 (Caddy или nginx с HTTPS → `127.0.0.1:8080`) или создай именованный туннель Cloudflare.
 
-**ИИ-ревьюер:** получи ключ на [platform.claude.com](https://platform.claude.com) и впиши в `.env` →
-`ANTHROPIC_API_KEY=`. Используется модель Claude Opus 5.5; если модель откажется отвечать по правилам безопасности,
-запрос автоматически повторяется на запасной модели. Лимит — `AI_DAILY_LIMIT` запросов в сутки на человека.
+**ИИ-ревьюер:** бесплатно работает на Google Gemini — получи ключ на
+[aistudio.google.com](https://aistudio.google.com) («Get API key») и впиши в `.env` → `GEMINI_API_KEY=`
+(на Render — в разделе Environment сервиса). Вместо него можно задать `GROQ_API_KEY`, `OPENROUTER_API_KEY`
+(тоже бесплатные тарифы) или `ANTHROPIC_API_KEY` (Claude, платно). Лимит — `AI_DAILY_LIMIT` запросов в сутки на человека.
 Без ключа раздел работает офлайн: выдаёт типовые вопросы комиссии.
 
 ### Посмотреть приложение без Telegram
@@ -208,7 +209,7 @@ bot/
   ics.py         — экспорт в календарь
   handlers/      — обработчики разделов
   rewards.py     — монеты, достижения, питомец, еда, мини-игры, магазин
-  ai.py          — ИИ-ревьюер и тренажёр защиты (Claude)
+  ai.py          — ИИ-ревьюер и тренажёр защиты (Gemini / Groq / OpenRouter / Claude)
   webapp/
     server.py    — API Mini App (Starlette), запускается вместе с ботом
     auth.py      — проверка подписи Telegram initData
