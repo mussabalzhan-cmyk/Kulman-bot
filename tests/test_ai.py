@@ -176,6 +176,25 @@ class AITest(unittest.TestCase):
         self.assertNotIn("reasoning_effort", bodies[1])
         self.assertEqual(bodies[0]["model"], bodies[1]["model"])
 
+    def test_backup_provider_when_limit_is_reached(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+        os.environ["GROQ_API_KEY"] = "q-test"
+        self.assertEqual(ai.providers(), ["gemini", "groq"])
+
+        def handler(req):
+            if "googleapis" in str(req.url):
+                return httpx.Response(429, json={"error": {"message": "Quota exceeded: PerDay FreeTier"}})
+            self.assertEqual(req.headers["authorization"], "Bearer q-test")
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ответ запасного"}}]})
+        self.serve(handler)
+        self.assertEqual(self.ask(), "ответ запасного")
+
+        # запасного ключа нет — понятное сообщение про дневной лимит
+        os.environ.pop("GROQ_API_KEY")
+        with self.assertRaises(ai.AIError) as e:
+            self.ask()
+        self.assertIn("Дневной", str(e.exception))
+
     def test_custom_model(self):
         os.environ["GROQ_API_KEY"] = "q"
         os.environ["AI_MODEL"] = "my-model"
