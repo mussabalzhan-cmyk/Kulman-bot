@@ -180,6 +180,11 @@ class ApiTest(unittest.TestCase):
         r = self.ok("POST", "/ai/defense", uid=60, json={"project": {"title": "x"}, "messages": []})
         self.assertIn("Вопрос 1", r["text"])
         self.assertEqual(self.call("POST", "/ai/hack", uid=60, json={}).status_code, 404)
+        photo = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+        r = self.ok("POST", "/ai/review", uid=60, json={"project": {}, "images": [photo]})  # офлайн: фото вместо описания
+        self.assertIn("1.", r["text"])
+        self.assertEqual(self.call("POST", "/ai/review", uid=60, json={"project": {}, "images": ["мусор"]}).status_code, 400)
+        self.assertEqual(self.call("POST", "/ai/defense", uid=60, json={"project": {}, "images": [photo] * 4}).status_code, 400)
         z = self.ok("POST", "/zombie", uid=60, json={"on": True, "hours": 3})
         self.assertGreater(z["zombie_until"], time.time() + 2 * 3600)
         self.assertIn("zombie", [a["code"] for a in z.get("unlocked", [])])

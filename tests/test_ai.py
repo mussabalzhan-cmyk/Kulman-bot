@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import httpx  # noqa: E402
 
-from bot import ai  # noqa: E402
+from bot import ai, db  # noqa: E402
 
 AI_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "AI_ENABLED", "AI_PROVIDER", "AI_MODEL",
            "GEMINI_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY")
@@ -22,6 +22,8 @@ class AITest(unittest.TestCase):
         self.saved = {k: os.environ.pop(k, None) for k in AI_VARS}
         ai._working_model.clear()
         self.requests = []
+        for uid in (71, 72, 73):
+            db.ensure_user(uid, uid, "Тест")
 
     def tearDown(self):
         for k in AI_VARS:
@@ -112,6 +114,58 @@ class AITest(unittest.TestCase):
         self.assertEqual(self.ask(), "да")
         self.assertIn("api.groq.com", str(self.requests[0].url))
         self.assertEqual(json.loads(self.requests[0].content)["model"], "my-model")
+
+    # ---------- фото работы ----------
+    PHOTO = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+
+    def test_images_validation(self):
+        self.assertEqual(ai.clean_images(None), [])
+        self.assertEqual(ai.clean_images([self.PHOTO]), [("image/jpeg", "/9j/4AAQSkZJRg==")])
+        for bad in ("фото", [self.PHOTO] * 4, ["http://example.com/a.jpg"], ["data:image/gif;base64,AAAA"],
+                    ["data:image/jpeg;base64,не-base64!"], ["data:image/jpeg;base64,"], [42]):
+            with self.assertRaises(ai.AIError, msg=repr(bad)[:60]):
+                ai.clean_images(bad)
+        big = "data:image/jpeg;base64," + "A" * (4 * (ai.MAX_IMAGE_BYTES // 3 + 10))
+        with self.assertRaises(ai.AIError):
+            ai.clean_images([big])
+
+    def test_review_sends_photo_to_gemini(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+        self.serve(lambda req: httpx.Response(200, json={"choices": [{"message": {"content": "вижу планшет"}}]}))
+        # с фото описание необязательно
+        text = asyncio.run(ai.review(71, {}, [self.PHOTO]))
+        self.assertEqual(text, "вижу планшет")
+        user_msg = json.loads(self.requests[0].content)["messages"][1]
+        self.assertEqual(user_msg["content"][0]["type"], "text")
+        self.assertIn("фото", user_msg["content"][0]["text"])
+        self.assertEqual(user_msg["content"][1], {"type": "image_url", "image_url": {"url": self.PHOTO}})
+        # без фото и без описания — понятная ошибка, запрос не уходит
+        with self.assertRaises(ai.AIError):
+            asyncio.run(ai.review(71, {}))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_defense_keeps_photo_in_first_message(self):
+        os.environ["GEMINI_API_KEY"] = "g-test"
+        self.serve(lambda req: httpx.Response(200, json={"choices": [{"message": {"content": "вопрос"}}]}))
+        history = [{"role": "assistant", "content": "Вопрос 1"}, {"role": "user", "content": "Ответ"}]
+        asyncio.run(ai.defense(72, {"title": "Библиотека"}, history, [self.PHOTO]))
+        msgs = json.loads(self.requests[0].content)["messages"]
+        self.assertEqual(msgs[1]["content"][1]["type"], "image_url")
+        self.assertEqual(msgs[2], {"role": "assistant", "content": "Вопрос 1"})
+        self.assertEqual(msgs[3], {"role": "user", "content": "Ответ"})
+
+    def test_photo_rejected_by_model(self):
+        os.environ["GROQ_API_KEY"] = "q"
+        self.serve(lambda req: httpx.Response(400, json={"error": {"message": "image input not supported"}}))
+        with self.assertRaises(ai.AIError) as e:
+            asyncio.run(ai.review(73, {"title": "Библиотека у парка", "concept": "Дом-книга"}, [self.PHOTO]))
+        self.assertIn("фото", str(e.exception))
+
+    def test_anthropic_image_format(self):
+        out = ai._with_images([{"role": "user", "content": "проект"}], [("image/png", "QUJD")], "anthropic")
+        self.assertEqual(out[0]["content"][0],
+                         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}})
+        self.assertEqual(out[0]["content"][1], {"type": "text", "text": "проект"})
 
 
 if __name__ == "__main__":
