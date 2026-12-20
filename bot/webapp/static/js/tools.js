@@ -249,19 +249,74 @@ function ProjectForm({ project, setProject }) {
   </div>`;
 }
 
+// ---------- фото работы ----------
+// Фото сжимаются прямо в телефоне (до 1280 px, JPEG) и живут только в памяти, пока открыто приложение.
+const MAX_PHOTOS = 3;
+let sharedPhotos = [];
+function shrinkPhoto(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(img.width * k)); c.height = Math.max(1, Math.round(img.height * k));
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", 0.8));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Не удалось открыть фото — выбери JPG или PNG")); };
+    img.src = url;
+  });
+}
+function usePhotos() {
+  const [photos, set] = useState(sharedPhotos);
+  return [photos, (p) => { sharedPhotos = p; set(p); }];
+}
+function PhotoPicker({ photos, setPhotos }) {
+  const input = useRef(null);
+  const [busy, setBusy] = useState(false);
+  const add = async (e) => {
+    const files = [...e.target.files].slice(0, MAX_PHOTOS - photos.length);
+    e.target.value = "";
+    if (!files.length) return;
+    setBusy(true);
+    const done = await run(() => Promise.all(files.map(shrinkPhoto)));
+    setBusy(false);
+    if (done) { setPhotos([...photos, ...done]); haptic("light"); }
+  };
+  return html`<div class="card" style="margin-top:12px">
+    <div style="font-size:13px;font-weight:700;color:var(--muted);margin-bottom:10px">Фото работы (необязательно)</div>
+    ${photos.length > 0 && html`<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">${photos.map((src, i) => html`
+      <div style="position:relative;width:88px;height:88px">
+        <img src=${src} alt=${"Фото " + (i + 1)} style="width:100%;height:100%;object-fit:cover;border-radius:12px;display:block;box-shadow:0 0 0 1px rgba(128,128,128,.35)" />
+        <button aria-label="Убрать фото" onClick=${() => setPhotos(photos.filter((_, j) => j !== i))}
+          style="position:absolute;top:-7px;right:-7px;width:26px;height:26px;border-radius:50%;border:0;background:var(--hot);color:#fff;font-size:16px;line-height:1;padding:0">×</button>
+      </div>`)}</div>`}
+    <input ref=${input} type="file" accept="image/*" multiple style="display:none" onChange=${add} />
+    ${photos.length < MAX_PHOTOS && html`<button class="btn block" disabled=${busy} onClick=${() => input.current?.click()}>
+      <${Icon} name="image" /> ${busy ? "Обрабатываю…" : photos.length ? "Добавить ещё фото" : "Добавить фото"}</button>`}
+    <div class="tiny muted" style="margin-top:8px">Планшет, чертежи, эскиз или макет — до ${MAX_PHOTOS} фото. ИИ разберёт то, что на них видно.</div>
+  </div>`;
+}
+
 function AIReview() {
   const [project, setP] = useState(storage(PROJECT_KEY) || {});
+  const [photos, setPhotos] = usePhotos();
   const [busy, setBusy] = useState(false);
   const [answer, setAnswer] = useState(null);
   const setProject = (p) => { setP(p); storage(PROJECT_KEY, p); };
   const ask = async () => {
     setBusy(true); setAnswer(null);
-    const r = await run(() => api("/ai/review", { method: "POST", body: { project } }));
+    const r = await run(() => api("/ai/review", { method: "POST", body: { project, images: photos } }));
     setBusy(false);
     if (r) { setAnswer(r.text); haptic("success"); }
   };
   return html`<div class="fade-in"><${Header} title="ИИ-ревьюер" sub="Разбор концепции глазами комиссии" />
     <${ProjectForm} project=${project} setProject=${setProject} />
+    <${PhotoPicker} photos=${photos} setPhotos=${setPhotos} />
     <button class="btn primary block" style="margin-top:12px" disabled=${busy} onClick=${ask}>${busy ? "Думаю… (до минуты)" : "Получить разбор"}</button>
     ${answer && html`<div class="card md" style="margin-top:14px" dangerouslySetInnerHTML=${{ __html: md(answer) }}></div>
       <button class="btn block" style="margin-top:10px" onClick=${() => store.push(DefenseTrainer)}><${Icon} name="mic" /> Потренировать защиту</button>`}
@@ -274,11 +329,12 @@ function DefenseTrainer() {
   const [msgs, setMsgs] = useState([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
+  const [photos, setPhotos] = usePhotos();
   const bottom = useRef(null);
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: "smooth" }); }, [msgs.length, busy]);
   const send = async (history) => {
     setBusy(true);
-    const r = await run(() => api("/ai/defense", { method: "POST", body: { project, messages: history } }));
+    const r = await run(() => api("/ai/defense", { method: "POST", body: { project, messages: history, images: photos } }));
     setBusy(false);
     if (r) setMsgs([...history, { role: "assistant", content: r.text }]);
   };
@@ -291,6 +347,7 @@ function DefenseTrainer() {
   if (!msgs.length && !busy) {
     return html`<div class="fade-in"><${Header} title="Тренажёр защиты" sub="5 вопросов комиссии — отвечай как на защите" />
       <${ProjectForm} project=${project} setProject=${setP} />
+      <${PhotoPicker} photos=${photos} setPhotos=${setPhotos} />
       <button class="btn primary block" style="margin-top:12px" onClick=${start}>Начать защиту</button>
       <div class="tiny muted center" style="margin-top:10px">Совет: отвечай вслух, а потом коротко запиши — так лучше запоминается.</div>
     </div>`;
